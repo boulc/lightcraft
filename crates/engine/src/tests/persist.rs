@@ -722,3 +722,42 @@ fn ownership_due_at_close_is_written_after_the_closing_snapshot() {
     let v: serde_json::Value = serde_json::from_slice(&prefs).unwrap();
     assert_eq!(v["gpsOwned"], json!([id.0]), "written after the snapshot");
 }
+
+/// An SMB session that dropped loses the lock without noticing, and another computer can take the
+/// library. The session that lost it must not write over what the other one saved: not the log, not a
+/// snapshot, not on close, and not after the other one closed again and took its note away.
+#[test]
+fn a_session_that_lost_the_lock_writes_nothing_over_the_library() {
+    for their_note_is_left in [true, false] {
+        let dir = std::env::temp_dir().join(format!("lc-lost-lock-{their_note_is_left}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        s.open_library(&dir, false).unwrap();
+        s.execute("album.create", &json!({"name": "before"})).unwrap();
+        s.flush_log().unwrap();
+
+        // another computer: its note in place of ours (or none, once it closed), and its own record
+        let note = dir.join(lightcraft_catalog::lock::OWNER);
+        if their_note_is_left {
+            std::fs::write(&note, b"another computer's note").unwrap();
+        } else {
+            std::fs::remove_file(&note).unwrap();
+        }
+        let mut log = std::fs::read(dir.join("catalog.log")).unwrap();
+        log.extend_from_slice(b"their record\n");
+        std::fs::write(dir.join("catalog.log"), &log).unwrap();
+        let snapshot = std::fs::read(dir.join("catalog.snap")).unwrap();
+
+        let _ = s.execute("album.create", &json!({"name": "after"}));
+        let _ = s.flush_log();
+        s.persist_if_dirty();
+        let closed = s.close_library();
+
+        assert_eq!(std::fs::read(dir.join("catalog.log")).unwrap(), log, "their record is still there");
+        assert_eq!(std::fs::read(dir.join("catalog.snap")).unwrap(), snapshot, "no snapshot replaced theirs");
+        let why = closed.expect_err("the change was not saved, and closing says so").to_string();
+        assert!(why.contains("no longer holds the lock"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -8,6 +8,10 @@ wait: it writes and syncs its snapshot before it returns, and the first snapshot
 it keeps on the caller's thread. Now and then the log is
 compacted into a new snapshot. This page covers what happens to a library's files when a newer version opens it.
 
+## A lock lost while the library is open
+
+A file server drops the session of a computer that is asleep or off the network and releases its locks, so another computer can open the library while the first one still has it open. Before every write of a library file, LightCraft checks that `catalog.lock.owner` still holds the note its own lock wrote. When the note is another one, or gone, nothing is written: the changes are reported as not saved, and the library has to be opened again after restarting LightCraft. The check and the write that follows are two operations, not one.
+
 ## Going back to an older version
 
 Opening a library saved in an older catalog format with a newer LightCraft rewrites it in that version's format, and
