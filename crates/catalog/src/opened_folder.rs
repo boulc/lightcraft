@@ -20,7 +20,10 @@
 //!   tells them apart. A folder moved away keeps its own inode number; one deleted and made again
 //!   may be given the same inode number back, so on the same device two creation times that are
 //!   both known must agree too.
-//! - **The note of the lock:** some file systems number a folder anew each time they are mounted
+//! - **The lock, on every system:** a check also asks that the folder still holds the note this
+//!   session's lock wrote, so a session whose lock was released under it writes nothing over what
+//!   the next holder saved.
+//! - **The note as identity:** some file systems number a folder anew each time they are mounted
 //!   (FAT and exFAT on Linux, sshfs, cifs without server inode numbers) and some keep no creation
 //!   time to go by (NFS). A folder that holds exactly the owner note this session's lock wrote
 //!   ([`OpenedFolder::vouch`]) is the opened folder whatever its numbers say: the note holds a
@@ -172,10 +175,40 @@ impl OpenedFolder {
             // (the same device number is the same volume's: another folder on it was put at the path)
             return Err(self.refuse(if was.dev == is.dev { "it was moved or replaced" } else { "a different drive or share is there now" }));
         }
+        self.check_lock_note()?;
         if inner.refused.swap(false, Ordering::Relaxed) {
-            log::info!("library folder {}: the folder this library was opened from is back", inner.path.display());
+            log::info!("library folder {}: saving again", inner.path.display());
         }
         Ok(())
+    }
+
+    /// `Ok` while the folder still holds the note this session's lock wrote (or the lock wrote
+    /// none). A lock can be lost without the session being told: a file server drops the SMB
+    /// session of a computer that is asleep or off the network and releases its locks, and another
+    /// computer opens the library. Its note then takes the place of ours, and is removed when it
+    /// closes: either way the library may hold changes this session never read, so writing would
+    /// undo them. Never comes back: the library has to be opened anew.
+    fn check_lock_note(&self) -> io::Result<()> {
+        let Some(ours) = self.note() else { return Ok(()) };
+        let path = self.inner.path.join(crate::lock::OWNER);
+        match std::fs::read(&path) {
+            Ok(now) if now == ours => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // the drive doesn't answer: nothing says the lock was lost, but nothing says it is held
+            Err(e) => {
+                let what = format!("can't tell whether this session still holds the lock of {}: {e}", self.inner.path.display());
+                return Err(io::Error::new(e.kind(), what));
+            }
+        }
+        let why = format!(
+            "this session no longer holds the lock of {} (another computer may have opened it), so nothing is written to it: quit LightCraft and open the library again",
+            self.inner.path.display()
+        );
+        if !self.inner.refused.swap(true, Ordering::Relaxed) {
+            log::warn!("library folder: {why}");
+        }
+        Err(io::Error::other(why))
     }
 
     /// The error for a path that doesn't lead to the opened folder, `what` being what is there.

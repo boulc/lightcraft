@@ -54,6 +54,10 @@ in every run, and the time the caller was blocked by a background compaction sta
 **What this does not change.** The whole catalog is still held in memory and still written as one file; a compaction
 still takes as long as the snapshot is large (1.5 s on a worker thread at 100,000 photos).
 
+## A lock lost while the library is open
+
+A file server drops the session of a computer that is asleep or off the network and releases its locks, so another computer can open the library while the first one still has it open. Before every write of a library file, LightCraft checks that `catalog.lock.owner` still holds the note its own lock wrote. When the note is another one, or gone, nothing is written: the changes are reported as not saved, and the library has to be opened again after restarting LightCraft. The check and the write that follows are two operations, not one.
+
 ## Going back to an older version
 
 Opening a library saved in an older catalog format with a newer LightCraft rewrites it in that version's format, and
