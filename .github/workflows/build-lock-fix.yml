@@ -1,0 +1,30 @@
+name: Trial build (lock fix on v0.22.0)
+
+on:
+  push:
+    branches:
+      - test/TheGnouCommunity-Infrastructure-2800_build-0.22.0-lock-fix
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo --version
+      - name: Build the app
+        run: cargo build --release --locked -p lightcraft
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lightcraft-0.22.0-lock-fix-windows-x64
+          path: target/release/lightcraft.exe
+          if-no-files-found: error
+      # after the upload: the app can be tried while these run
+      - name: Test the lost lock on Windows
+        shell: bash
+        run: |
+          cargo test --locked -p lightcraft-engine --lib -- lost_the_lock
+          cargo test --locked -p lightcraft-ui-egui --lib -- quit_unsaved::
