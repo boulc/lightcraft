@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::lock::{LOCK, OWNER};
+use crate::lock::{LOCK, OWNER, WATCH_EVERY, parse_watch_every, watch_every};
 use crate::*;
 
 /// Taken by every test here that holds a lock in this process. On Unix, spawning the child of
@@ -320,4 +320,44 @@ fn dropping_the_lock_removes_its_own_note_from_its_own_folder() {
     drop(lock);
     assert!(!dir.join(OWNER).exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A lock the file system released under the session is taken again while nobody else has had the
+/// library, so a second program is refused again; once somebody else has had it, it stays lost.
+#[test]
+fn a_released_lock_is_taken_again_only_while_nobody_else_had_the_library() {
+    let _serial = serial();
+    let dir = std::env::temp_dir().join(format!("lc-relock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !done() {
+            assert!(std::time::Instant::now() < until, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+
+    let first = LibraryLock::acquire(&dir, "first").unwrap();
+    first.drop_os_lock();
+    // longer than one look of the watcher: probing sooner would itself take the free lock
+    std::thread::sleep(watch_every() * 3);
+    assert!(matches!(LibraryLock::acquire(&dir, "second"), Err(LockError::InUse(_))), "the lock was taken again");
+    assert!(!first.lost());
+
+    first.drop_os_lock();
+    drop(LibraryLock::acquire(&dir, "second").unwrap());
+    wait("another opening was never noticed", &|| first.lost());
+    drop(LibraryLock::acquire(&dir, "third").expect("a lost lock is not taken again"));
+    drop(first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A value the watcher can't use must not stop it or make it spin.
+#[test]
+fn an_unusable_lock_check_interval_falls_back_to_the_default() {
+    for unusable in [None, Some(""), Some("0"), Some("-1"), Some("3601"), Some("2.5"), Some("soon")] {
+        assert_eq!(parse_watch_every(unusable), WATCH_EVERY, "{unusable:?}");
+    }
+    assert!(parse_watch_every(Some(" 30 ")) > WATCH_EVERY);
 }
