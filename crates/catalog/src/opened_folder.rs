@@ -244,7 +244,7 @@ impl OpenedFolder {
         Err(io::Error::other(why))
     }
 
-    /// Whether a write or [`OpenedFolder::look_for_lost_lock`] has found the lock lost. Never touches the drive.
+    /// Whether a write or a look of [`crate::LibraryLock`]'s watcher has found the lock lost. Never touches the drive.
     pub fn lock_lost(&self) -> bool {
         self.inner.lost.load(Ordering::Relaxed)
     }
@@ -253,19 +253,6 @@ impl OpenedFolder {
     /// one is kept, and `wake` is only run for it.
     pub fn on_lock_lost(&self, wake: impl FnOnce() -> Box<dyn Fn() + Send + Sync>) {
         self.inner.waker.get_or_init(|| Waker(wake()));
-    }
-
-    /// Look for the loss of the lock without writing, for [`crate::LibraryLock`]'s watcher. Only a
-    /// folder that is there and is the locked one can tell: a drive that is away or doesn't answer
-    /// says nothing.
-    pub(crate) fn look_for_lost_lock(&self) {
-        if self.note().is_none() {
-            return;
-        }
-        // `check` reads the note last, after it has made sure of the folder, and marks a lost lock
-        if let Err(e) = self.check() {
-            log::debug!("library folder: {e}");
-        }
     }
 
     /// The error for a path that doesn't lead to the opened folder, `what` being what is there.
