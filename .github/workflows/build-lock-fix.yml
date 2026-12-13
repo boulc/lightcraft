@@ -26,5 +26,6 @@ jobs:
       - name: Test the lost lock on Windows
         shell: bash
         run: |
+          cargo test --locked -p lightcraft-catalog --lib -- lock
           cargo test --locked -p lightcraft-engine --lib -- lost_the_lock
           cargo test --locked -p lightcraft-ui-egui --lib -- quit_unsaved::
