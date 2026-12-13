@@ -723,9 +723,9 @@ fn ownership_due_at_close_is_written_after_the_closing_snapshot() {
     assert_eq!(v["gpsOwned"], json!([id.0]), "written after the snapshot");
 }
 
-/// An SMB session that dropped loses the lock without noticing, and another computer can take the
-/// library. The session that lost it must not write over what the other one saved: not the log, not a
-/// snapshot, not on close, and not after the other one closed again and took its note away.
+/// A lock lost under an open session (a network file system dropped it) lets another LightCraft open
+/// the library. The session that lost it must not write over what the other one saved: not the log,
+/// not a snapshot, not on close, and not after the other one closed again and took its note away.
 #[test]
 fn a_session_that_lost_the_lock_writes_nothing_over_the_library() {
     for their_note_is_left in [true, false] {
@@ -736,11 +736,19 @@ fn a_session_that_lost_the_lock_writes_nothing_over_the_library() {
         s.open_library(&dir, false).unwrap();
         s.execute("album.create", &json!({"name": "before"})).unwrap();
         s.flush_log().unwrap();
+        assert!(!s.library_lock_lost());
+        let (woke, woken) = std::sync::mpsc::channel();
+        s.wake_on_library_lock_loss(|| {
+            let woke = woke.clone();
+            Box::new(move || {
+                let _ = woke.send(());
+            })
+        });
 
-        // another computer: its note in place of ours (or none, once it closed), and its own record
+        // another LightCraft: its note in place of ours (or none, once it closed), and its own record
         let note = dir.join(lightcraft_catalog::lock::OWNER);
         if their_note_is_left {
-            std::fs::write(&note, b"another computer's note").unwrap();
+            std::fs::write(&note, b"another lock's note").unwrap();
         } else {
             std::fs::remove_file(&note).unwrap();
         }
@@ -748,6 +756,10 @@ fn a_session_that_lost_the_lock_writes_nothing_over_the_library() {
         log.extend_from_slice(b"their record\n");
         std::fs::write(dir.join("catalog.log"), &log).unwrap();
         let snapshot = std::fs::read(dir.join("catalog.snap")).unwrap();
+
+        // noticed without a change being made: the lock's own watcher looks, and says so
+        woken.recv_timeout(std::time::Duration::from_secs(20)).expect("the lost lock was never noticed");
+        assert!(s.library_lock_lost());
 
         let _ = s.execute("album.create", &json!({"name": "after"}));
         let _ = s.flush_log();
