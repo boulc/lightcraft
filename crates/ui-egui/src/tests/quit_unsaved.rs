@@ -212,3 +212,29 @@ fn quitting_waits_for_what_the_log_thread_has_not_written_yet() {
     assert!(!closes || saved == Some(lightcraft_catalog::Flag::Reject), "closed with the flag in no file: {saved:?}");
     assert!(closes, "the closing snapshot saved it, so the window may close: {:?} {saved:?}", prompt);
 }
+
+/// Another LightCraft took the library over: the app says so without waiting for a change, blocks
+/// the window, and only quits.
+#[test]
+fn a_lost_library_lock_blocks_the_window_until_it_quits() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-lock-lost-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = lightcraft_engine::Session::new();
+    s.open_library(&dir, false).unwrap();
+    let app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.step();
+    assert!(!crate::panels::notices::blocks_input(&h.app));
+
+    std::fs::write(dir.join(lightcraft_catalog::lock::OWNER), b"another lock's note").unwrap();
+    let until = std::time::Instant::now() + T;
+    while !crate::panels::notices::blocks_input(&h.app) {
+        assert!(std::time::Instant::now() < until, "no prompt");
+        std::thread::sleep(Duration::from_millis(100));
+        h.step();
+    }
+    assert!(crate::panels::notices::may_close(&mut h.app), "nothing to save: the window's close button works");
+    click(&mut h, "button:lockLostQuit");
+    assert!(h.app.quit_confirmed, "the button quits");
+    let _ = std::fs::remove_dir_all(&dir);
+}

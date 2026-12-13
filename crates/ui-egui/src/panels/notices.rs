@@ -12,6 +12,11 @@ use crate::{LightcraftApp, QuitPrompt};
 /// Collect the library's settings-file warnings (each is shown once), the no-GPU notice once the GPU device has
 /// been tried, and the low-disk notice (once per session).
 pub fn logic(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // an idle window draws nothing: the lock's watcher wakes it when the lock is lost
+    app.session.wake_on_library_lock_loss(|| {
+        let ctx = ctx.clone();
+        Box::new(move || ctx.request_repaint())
+    });
     let new = app.session.take_library_warnings();
     app.notices.extend(new);
     // a low-disk notice still queued from the library that was open before is not this one's
@@ -121,11 +126,15 @@ fn unsaved_message(n: usize, e: &str) -> String {
     crate::i18n::tr_format!("{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.", s, lost, n = n, e = e)
 }
 
+/// The text of the prompt for a library whose lock was lost.
+const LOCK_LOST: &str = "LightCraft lost its lock on this library, for example while the computer was asleep or off the network, and another copy of LightCraft may have opened it. Nothing you change here can be saved any more. Quit LightCraft and open the library again.";
+
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
 /// can be cancelled (an import, an export…) are asked about first; then changes that couldn't be
 /// written are retried — the log, then a snapshot of everything in memory.
 pub fn may_close(app: &mut LightcraftApp) -> bool {
-    if app.quit_confirmed {
+    // a lost lock leaves nothing that could be saved, so nothing to ask about
+    if app.quit_confirmed || app.session.library_lock_lost() {
         return true;
     }
     // before the library is touched: a Cancel here keeps working with it
@@ -181,12 +190,20 @@ enum Choice {
     Settings,
 }
 
+/// Whether the lost-lock prompt is up: it comes before every other and stays until the app quits.
+fn lock_lost_prompt(app: &LightcraftApp) -> bool {
+    !app.quit_confirmed && app.session.library_lock_lost()
+}
+
 /// The prompt (quit or settings notice) that owns input this frame, if any.
 ///
 /// The dim area is `Order::Foreground`, so a settled egui pass routes pointer input to it before
 /// the main view or a `Middle` dialog. The control channel and raw keyboard/event handlers do not
 /// go through that hit test, however: they must consult this explicit barrier as well.
 pub(crate) fn prompt_layer(app: &LightcraftApp) -> Option<egui::LayerId> {
+    if lock_lost_prompt(app) {
+        return Some(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("lock-lost")));
+    }
     let id = match (&app.quit_prompt, app.notices.is_empty()) {
         (Some(QuitPrompt::Tasks(_)), _) => "quit-tasks",
         (Some(QuitPrompt::Unsaved(_)), _) => "quit-unsaved",
@@ -223,6 +240,9 @@ struct PromptKey {
 /// Identity of the prompt currently owning input: its layer, text and, for the settings-notice
 /// queue, the number of notices remaining, including the one shown. `None` when no prompt is up.
 fn prompt_key(app: &LightcraftApp) -> Option<PromptKey> {
+    if lock_lost_prompt(app) {
+        return Some(PromptKey { layer: prompt_layer(app)?, text: LOCK_LOST.to_string(), queue_len: 0 });
+    }
     let (layer, text, queue_len) = match (&app.quit_prompt, app.notices.first()) {
         (Some(prompt), _) => (prompt_layer(app)?, prompt.text().to_string(), 0),
         (None, Some(text)) => (prompt_layer(app)?, text.clone(), app.notices.len()),
@@ -615,6 +635,15 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&s
 /// and re-checks for unsaved changes; quit-with-unsaved retries, quits or cancels; a settings
 /// notice is removed when acknowledged. Returns without drawing when no prompt is up.
 pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
+    if lock_lost_prompt(app) {
+        let buttons = [("lockLostQuit", "Quit LightCraft", Choice::QuitAnyway)];
+        let text = crate::i18n::tr(LOCK_LOST).to_string();
+        if window(ctx, "lock-lost", "Library no longer locked", &text, &buttons, &mut app.notice_input).is_some() {
+            app.quit_confirmed = true;
+            app.ui.quit = true;
+        }
+        return;
+    }
     if let Some(QuitPrompt::Tasks(text)) = app.quit_prompt.clone() {
         let buttons = [("quitAnyway", "Quit Anyway", Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];
         let Some(i) = window(ctx, "quit-tasks", "Quit while tasks are running?", &text, &buttons, &mut app.notice_input) else {

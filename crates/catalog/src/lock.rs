@@ -124,6 +124,8 @@ pub struct LibraryLock {
     folder: Option<OpenedFolder>,
     /// The owner note as this lock wrote it (`None`: it wrote none).
     note: Option<Vec<u8>>,
+    /// Stops the watcher of [`LibraryLock::lost`] when dropped.
+    _watch: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl LibraryLock {
@@ -132,7 +134,7 @@ impl LibraryLock {
         let folder = OpenedFolder::at(dir).ok();
         let unlocked = |why: io::Error| {
             log::warn!("library {}: can't lock {LOCK} ({why}); opening it without protection against a second program", dir.display());
-            LibraryLock { dir: dir.to_path_buf(), file: None, held: false, folder: folder.clone(), note: None }
+            LibraryLock { dir: dir.to_path_buf(), file: None, held: false, folder: folder.clone(), note: None, _watch: None }
         };
         let file = match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(LOCK)) {
             Ok(f) => f,
@@ -159,7 +161,8 @@ impl LibraryLock {
                 None
             }
         });
-        Ok(LibraryLock { dir: dir.to_path_buf(), file: Some(file), held: true, folder, note })
+        let watch = note.as_ref().and(folder.as_ref()).and_then(watch);
+        Ok(LibraryLock { dir: dir.to_path_buf(), file: Some(file), held: true, folder, note, _watch: watch })
     }
 
     /// The OS lock is held (`false`: the file system can't lock; opened unprotected).
@@ -179,6 +182,12 @@ impl LibraryLock {
     /// The owner note this lock wrote (`None`: it wrote none, so no folder is told by it).
     pub fn note(&self) -> Option<&[u8]> {
         self.note.as_deref()
+    }
+
+    /// The lock was lost while this session held it: the folder's note is another's, or gone. A
+    /// thread of the lock looks every [`WATCH_EVERY`] (not on wasm). Never touches the drive.
+    pub fn lost(&self) -> bool {
+        self.folder.as_ref().is_some_and(OpenedFolder::lock_lost)
     }
 
     /// Another descriptor on the locked file: what a process spawned by another thread holds
@@ -204,6 +213,39 @@ impl LibraryLock {
     }
 }
 
+/// How often a held lock looks whether it is still this session's.
+pub const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Start the thread that looks for the loss of the lock of `folder`. It ends once the returned
+/// sender is dropped; nothing waits for it, so a drive that hangs never holds up the release.
+#[cfg(not(target_arch = "wasm32"))]
+fn watch(folder: &OpenedFolder) -> Option<std::sync::mpsc::Sender<()>> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (stop, stopped) = channel::<()>();
+    let folder = folder.clone();
+    let thread = std::thread::Builder::new().name("library-lock".into()).spawn(move || {
+        while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(WATCH_EVERY) {
+            // (released while this thread waited: the note's removal is not a loss)
+            if folder.lock_lost() || matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                break;
+            }
+            folder.look_for_lost_lock();
+        }
+    });
+    match thread {
+        Ok(_) => Some(stop),
+        Err(e) => {
+            log::warn!("can't watch the library lock: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn watch(_: &OpenedFolder) -> Option<std::sync::mpsc::Sender<()>> {
+    None
+}
+
 /// Write the owner note into `dir`: a new file in place of whatever is at the name (a link planted
 /// there in a library folder someone else prepared is removed, never written through, as for the
 /// staging files, #1502), and only while `dir` still leads to the folder the lock file was opened in.
@@ -222,6 +264,8 @@ impl Drop for LibraryLock {
     /// the handle still closes right after, which releases the lock once every copy is gone, as
     /// before.
     fn drop(&mut self) {
+        // the watcher first: the note's removal below is not a loss
+        self._watch = None;
         if self.held {
             self.remove_own_note();
             if let Some(f) = &self.file

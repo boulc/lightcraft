@@ -10,7 +10,9 @@ compacted into a new snapshot. This page covers what happens to a library's file
 
 ## A lock lost while the library is open
 
-A file server drops the session of a computer that is asleep or off the network and releases its locks, so another computer can open the library while the first one still has it open. Before every write of a library file, LightCraft checks that `catalog.lock.owner` still holds the note its own lock wrote. When the note is another one, or gone, nothing is written: the changes are reported as not saved, and the library has to be opened again after restarting LightCraft. The check and the write that follows are two operations, not one.
+A session can lose its lock without being told: a network file system (SMB, NFS and others) drops the locks of a computer that is asleep or off the network, and some don't carry locks between computers at all. Another LightCraft, on any computer, can then open the library while the first one still has it open. Before every write of a library file, LightCraft checks that `catalog.lock.owner` still holds the note its own lock wrote. When the note is another one, or gone, nothing is written: the changes are reported as not saved, and the library has to be opened again after restarting LightCraft. The check and the write that follows are two operations, not one.
+
+The lock also looks at the note every few seconds on a thread of its own, so the loss is found without a change being made. The app then shows a prompt that blocks the window and only quits, and `library.info` reports `lockLost`. A change made between the loss and the next look is refused like any other write.
 
 ## Going back to an older version
 
