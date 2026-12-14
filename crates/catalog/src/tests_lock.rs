@@ -353,6 +353,41 @@ fn a_released_lock_is_taken_again_only_while_nobody_else_had_the_library() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A network file system can drop a lock on the server while this computer still counts it on the
+/// handle it was taken with, which then refuses every new one. A handle of this session that still
+/// holds the lock stands for it: after an outage it is closed before the lock is taken again.
+#[test]
+fn after_an_outage_the_old_handle_is_closed_before_the_lock_is_taken_again() {
+    let _serial = serial();
+    let dir = std::env::temp_dir().join(format!("lc-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = LibraryLock::acquire(&dir, "first").unwrap();
+
+    let mut doubt = true;
+    first.look_now(&mut doubt);
+    assert!(!doubt, "the lock was not taken again with a new handle");
+    assert!(matches!(LibraryLock::acquire(&dir, "second"), Err(LockError::InUse(_))));
+    assert!(!first.lost());
+
+    // a folder that stops answering is what raises the doubt (Windows can't rename an open folder)
+    #[cfg(unix)]
+    {
+        let away = dir.with_extension("away");
+        std::fs::rename(&dir, &away).unwrap();
+        first.look_now(&mut doubt);
+        assert!(doubt, "the outage was not noticed");
+        std::fs::rename(&away, &dir).unwrap();
+        first.look_now(&mut doubt);
+        assert!(!doubt, "the lock was not taken again once the folder answered");
+        assert!(!first.lost());
+    }
+
+    drop(first);
+    drop(LibraryLock::acquire(&dir, "second").expect("released on drop"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A value the watcher can't use must not stop it or make it spin.
 #[test]
 fn an_unusable_lock_check_interval_falls_back_to_the_default() {

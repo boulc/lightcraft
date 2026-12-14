@@ -207,6 +207,14 @@ impl LibraryLock {
         locked(&self.file).as_ref().unwrap().unlock().unwrap();
     }
 
+    /// One look of the watcher, made now. Tests only.
+    #[cfg(test)]
+    pub(crate) fn look_now(&self, doubt: &mut bool) {
+        if let Some(folder) = &self.folder {
+            look(&self.dir, folder, &mut locked(&self.file), doubt);
+        }
+    }
+
     /// Another descriptor on the locked file: what a process spawned by another thread holds
     /// between fork and exec (a `dup` refers to the same open file description). Tests only (the
     /// test that uses it is Unix-only: `flock` semantics).
@@ -257,19 +265,33 @@ pub(crate) fn parse_watch_every(value: Option<&str>) -> Duration {
 
 /// One look of the watcher. A network file system can release the lock under a session that never
 /// hears of it, and the descriptor it was taken with is then useless: ask with a new one. The lock is
-/// taken before the note is read, so no other program can get in between the two.
+/// taken before the note is read, so no other program can get in between the two. `doubt` is set
+/// while the lock may have been lost that way: the folder stopped answering, or the computer slept.
 #[cfg(not(target_arch = "wasm32"))]
-fn look(dir: &Path, folder: &OpenedFolder, file: &mut Option<File>) {
+fn look(dir: &Path, folder: &OpenedFolder, file: &mut Option<File>, doubt: &mut bool) {
+    let open = || OpenOptions::new().read(true).write(true).open(dir.join(LOCK)).ok();
+    // A lock the server dropped can still be counted on this computer for the handle it was taken
+    // with, which refuses every new one: after an outage, close that handle before asking again.
+    if *doubt
+        && folder.check().is_ok()
+        && let Some(idle) = open()
+        && let Some(old) = file.replace(idle)
+        && let Err(e) = old.unlock()
+    {
+        log::debug!("library {}: can't release the old {LOCK}: {e}", dir.display());
+    }
     // refused while this session (or anyone) still holds it
-    let free = OpenOptions::new().read(true).write(true).open(dir.join(LOCK)).ok().filter(|f| f.try_lock().is_ok());
+    let free = open().filter(|f| f.try_lock().is_ok());
     let ours = folder.check();
     if let Err(e) = &ours {
         log::debug!("library folder: {e}");
+        *doubt = true;
     }
     let Some(free) = free else { return };
     if ours.is_ok() {
         log::info!("library {}: the lock had been released; taken again", dir.display());
         *file = Some(free);
+        *doubt = false;
     } else if let Err(e) = free.unlock() {
         log::warn!("library {}: can't release {LOCK}: {e}", dir.display());
     }
@@ -280,17 +302,24 @@ fn look(dir: &Path, folder: &OpenedFolder, file: &mut Option<File>) {
 #[cfg(not(target_arch = "wasm32"))]
 fn watch(dir: &Path, folder: &OpenedFolder, file: &LockedFile) -> Option<std::sync::mpsc::Sender<()>> {
     use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::SystemTime;
+    const ASLEEP: Duration = Duration::from_secs(10);
     let (stop, stopped) = channel::<()>();
     let (dir, folder, file) = (dir.to_path_buf(), folder.clone(), file.clone());
     let every = watch_every();
     let thread = std::thread::Builder::new().name("library-lock".into()).spawn(move || {
+        let mut doubt = false;
+        let mut last = SystemTime::now();
         while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+            // a wait far longer than asked for: the computer was asleep, and may have lost the lock
+            doubt |= last.elapsed().is_ok_and(|waited| waited > every + ASLEEP);
+            last = SystemTime::now();
             // held for the whole look, so the release can't happen in the middle of it
             let mut file = locked(&file);
             if file.is_none() || folder.lock_lost() {
                 break;
             }
-            look(&dir, &folder, &mut file);
+            look(&dir, &folder, &mut file, &mut doubt);
         }
     });
     match thread {
