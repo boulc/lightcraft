@@ -201,10 +201,13 @@ impl LibraryLock {
         self.folder.as_ref().is_some_and(OpenedFolder::lock_lost)
     }
 
-    /// Release the OS lock under the session, as a file server that drops it does. Tests only.
+    /// Release the OS lock under the session, as a file server that drops it does, and run
+    /// `meanwhile` before the watcher can look. Tests only.
     #[cfg(test)]
-    pub(crate) fn drop_os_lock(&self) {
-        locked(&self.file).as_ref().unwrap().unlock().unwrap();
+    pub(crate) fn released_while(&self, meanwhile: impl FnOnce()) {
+        let file = locked(&self.file);
+        file.as_ref().unwrap().unlock().unwrap();
+        meanwhile();
     }
 
     /// One look of the watcher, made now. Tests only.
