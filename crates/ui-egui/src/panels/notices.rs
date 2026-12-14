@@ -539,7 +539,7 @@ pub(crate) fn apply_completion(app: &mut LightcraftApp, completion: PromptComple
 
 /// Draw one modal prompt, a framework alert dialog over a scrim, and return the index of the chosen
 /// button. The safe Cancel/OK takes the keyboard focus, so Return and Space press it; Escape gives
-/// it too. A sizing pass is discarded so the first interactive pass has settled geometry.
+/// it too, and does nothing in a prompt that has neither. A sizing pass is discarded so the first interactive pass has settled geometry.
 fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&str, &str, Choice)], input: &mut PromptInput) -> Option<usize> {
     use craft::ui::contract::{Bind, Props as _, ShowContainer as _};
     use craft::ui::dialog::Dialog;
@@ -549,7 +549,8 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&s
     let t = Tokens::get(ctx);
     let last = buttons.len().checked_sub(1)?;
     input.drawn = true;
-    let cancel_index = buttons.iter().position(|(_, _, choice)| matches!(choice, Choice::Cancel | Choice::Ok)).unwrap_or(last);
+    let safe = buttons.iter().position(|(_, _, choice)| matches!(choice, Choice::Cancel | Choice::Ok));
+    let cancel_index = safe.unwrap_or(last);
     let mut chosen = input.activate.take().filter(|index| *index <= last);
     let specs: Vec<crate::dialogs::FooterSpec> = buttons
         .iter()
@@ -618,7 +619,7 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&s
             crate::widgets::announce_dialog(ctx, &output.response, crate::widgets::Modal::Alert);
             crate::widgets::describe_dialog(ctx, &output.response, text);
             if chosen.is_none() {
-                chosen = picked.get().filter(|index| *index <= last).or(output.closed.map(|_| cancel_index));
+                chosen = picked.get().filter(|index| *index <= last).or(output.closed.and(safe));
             }
         })
     });

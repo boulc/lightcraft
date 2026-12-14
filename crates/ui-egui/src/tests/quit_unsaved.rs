@@ -216,7 +216,7 @@ fn quitting_waits_for_what_the_log_thread_has_not_written_yet() {
 /// Another LightCraft took the library over: the app says so without waiting for a change, blocks
 /// the window, and only quits.
 #[test]
-fn a_lost_library_lock_blocks_the_window_until_it_quits() {
+fn a_lost_library_lock_is_announced_and_quits_only_from_its_button() {
     let dir = std::env::temp_dir().join(format!("lc-ui-lock-lost-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut s = lightcraft_engine::Session::new();
@@ -234,7 +234,43 @@ fn a_lost_library_lock_blocks_the_window_until_it_quits() {
         h.step();
     }
     assert!(crate::panels::notices::may_close(&mut h.app), "nothing to save: the window's close button works");
-    click(&mut h, "button:lockLostQuit");
-    assert!(h.app.quit_confirmed, "the button quits");
+    h.step();
+    h.step();
+
+    // what a screen reader is given: a modal alert that says why, with the focus on its one button
+    h.view.ctx.enable_accesskit();
+    let tree = |h: &mut Headless| {
+        let ctx = h.view.ctx.clone();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let raw = egui::RawInput { screen_rect: Some(screen), time: Some(h.time()), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| h.app.ui(ui));
+        out.textures_delta.clear();
+        out.platform_output.accesskit_update.expect("an AccessKit tree")
+    };
+    let focused = |h: &mut Headless| {
+        let update = tree(h);
+        let node = update.nodes.iter().find(|(id, _)| *id == update.focus).map(|(_, n)| n.label().unwrap_or_default().to_string());
+        node.unwrap_or_default()
+    };
+    let update = tree(&mut h);
+    let alert = update.nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::AlertDialog).expect("an alert dialog");
+    assert!(alert.is_modal());
+    assert_eq!(alert.label(), Some("Library no longer locked"));
+    assert!(alert.description().is_some_and(|d| d.contains("Quit LightCraft")), "the alert says what to do");
+    assert_eq!(focused(&mut h), "Quit LightCraft");
+
+    let press = |h: &mut Headless, key: &str| {
+        assert_eq!(h.request("ui.key", json!({"key": key}), T)["ok"], true, "{key}");
+        for _ in 0..4 {
+            h.step();
+        }
+    };
+    press(&mut h, "Tab");
+    assert_eq!(focused(&mut h), "Quit LightCraft", "Tab stays in the alert");
+    // Escape is pressed out of habit, and there is nothing to go back to: it must not end the app
+    press(&mut h, "Escape");
+    assert!(!h.app.quit_confirmed && crate::panels::notices::blocks_input(&h.app), "Escape quit");
+    press(&mut h, "Enter");
+    assert!(h.app.quit_confirmed, "Enter on the button quits");
     let _ = std::fs::remove_dir_all(&dir);
 }
