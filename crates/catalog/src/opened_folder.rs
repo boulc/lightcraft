@@ -20,7 +20,10 @@
 //!   tells them apart. A folder moved away keeps its own inode number; one deleted and made again
 //!   may be given the same inode number back, so on the same device two creation times that are
 //!   both known must agree too.
-//! - **The note of the lock:** some file systems number a folder anew each time they are mounted
+//! - **The lock, on every system:** a check also asks that the folder still holds the note this
+//!   session's lock wrote, so a session whose lock was released under it writes nothing over what
+//!   the next holder saved.
+//! - **The note as identity:** some file systems number a folder anew each time they are mounted
 //!   (FAT and exFAT on Linux, sshfs, cifs without server inode numbers) and some keep no creation
 //!   time to go by (NFS). A folder that holds exactly the owner note this session's lock wrote
 //!   ([`OpenedFolder::vouch`]) is the opened folder whatever its numbers say: the note holds a
@@ -86,6 +89,15 @@ fn made_at(created: io::Result<SystemTime>) -> Option<SystemTime> {
     created.ok().filter(|t| *t != SystemTime::UNIX_EPOCH)
 }
 
+/// What [`OpenedFolder::on_lock_lost`] was given.
+struct Waker(Box<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Waker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waker")
+    }
+}
+
 /// The folder a library was opened from (see the module docs). Clones share one record, so the
 /// stores, the log's thread and the lock of a library all ask about the same folder.
 #[derive(Clone, Debug)]
@@ -100,6 +112,10 @@ struct Inner {
     id: Option<FolderId>,
     /// The last check refused: a change is logged when it starts and when it ends, not at every write.
     refused: AtomicBool,
+    /// The note was seen to be another's, or gone: the lock is lost, for good.
+    lost: AtomicBool,
+    /// Called once, when `lost` is set (see [`OpenedFolder::on_lock_lost`]).
+    waker: OnceLock<Waker>,
     /// The owner note this session's lock wrote into the folder (see [`OpenedFolder::vouch`]); set once.
     note: OnceLock<Vec<u8>>,
 }
@@ -115,7 +131,16 @@ impl OpenedFolder {
     }
 
     fn new(path: &Path, id: Option<FolderId>) -> OpenedFolder {
-        OpenedFolder { inner: Arc::new(Inner { path: path.to_path_buf(), id, refused: AtomicBool::new(false), note: OnceLock::new() }) }
+        OpenedFolder {
+            inner: Arc::new(Inner {
+                path: path.to_path_buf(),
+                id,
+                refused: AtomicBool::new(false),
+                lost: AtomicBool::new(false),
+                waker: OnceLock::new(),
+                note: OnceLock::new(),
+            }),
+        }
     }
 
     /// The path the folder was opened by.
@@ -172,10 +197,62 @@ impl OpenedFolder {
             // (the same device number is the same volume's: another folder on it was put at the path)
             return Err(self.refuse(if was.dev == is.dev { "it was moved or replaced" } else { "a different drive or share is there now" }));
         }
+        self.check_lock_note()?;
         if inner.refused.swap(false, Ordering::Relaxed) {
-            log::info!("library folder {}: the folder this library was opened from is back", inner.path.display());
+            log::info!("library folder {}: saving again", inner.path.display());
         }
         Ok(())
+    }
+
+    /// `Ok` while the folder still holds the note this session's lock wrote (or the lock wrote
+    /// none). A lock can be lost without the session being told: a network file system drops the
+    /// locks of a computer that is asleep or off the network, or has no locks that reach other
+    /// computers at all, and another LightCraft (another program, on any computer) opens the
+    /// library. Its note then takes the place of ours, and is removed when it closes: either way
+    /// the library may hold changes this session never read, so writing would undo them. Never
+    /// comes back: the library has to be opened anew.
+    fn check_lock_note(&self) -> io::Result<()> {
+        let Some(ours) = self.note() else { return Ok(()) };
+        let path = self.inner.path.join(crate::lock::OWNER);
+        match std::fs::read(&path) {
+            Ok(now) if now == ours => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // without the lock file either, this isn't a library that another LightCraft closed
+                if !self.inner.path.join(crate::lock::LOCK).exists() {
+                    return Err(self.refuse("its library files are gone"));
+                }
+            }
+            // the drive doesn't answer: nothing says the lock was lost, but nothing says it is held
+            Err(e) => {
+                let what = format!("can't tell whether this session still holds the lock of {}: {e}", self.inner.path.display());
+                return Err(io::Error::new(e.kind(), what));
+            }
+        }
+        if !self.inner.lost.swap(true, Ordering::Relaxed)
+            && let Some(wake) = self.inner.waker.get()
+        {
+            (wake.0)();
+        }
+        let why = format!(
+            "this session no longer holds the lock of {} (another LightCraft may have opened it), so nothing is written to it: quit LightCraft and open the library again",
+            self.inner.path.display()
+        );
+        if !self.inner.refused.swap(true, Ordering::Relaxed) {
+            log::warn!("library folder: {why}");
+        }
+        Err(io::Error::other(why))
+    }
+
+    /// Whether a write or a look of [`crate::LibraryLock`]'s watcher has found the lock lost. Never touches the drive.
+    pub fn lock_lost(&self) -> bool {
+        self.inner.lost.load(Ordering::Relaxed)
+    }
+
+    /// Have `wake`'s result called when the lock is found lost, so an idle host can look. The first
+    /// one is kept, and `wake` is only run for it.
+    pub fn on_lock_lost(&self, wake: impl FnOnce() -> Box<dyn Fn() + Send + Sync>) {
+        self.inner.waker.get_or_init(|| Waker(wake()));
     }
 
     /// The error for a path that doesn't lead to the opened folder, `what` being what is there.

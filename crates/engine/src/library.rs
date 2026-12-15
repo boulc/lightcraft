@@ -1395,6 +1395,24 @@ impl Session {
         result
     }
 
+    /// The open library's lock was lost: another LightCraft may have opened it, nothing more is
+    /// written to it, and it has to be opened again in a new run. Cheap (no drive access): a thread
+    /// of the lock looks.
+    pub fn library_lock_lost(&self) -> bool {
+        self.library
+            .as_ref()
+            .is_some_and(|l| l.lock.as_ref().is_some_and(LibraryLock::lost) || l.folder.as_ref().is_some_and(OpenedFolder::lock_lost))
+    }
+
+    /// Have `wake`'s result called once the lock of the open library is found lost, from another
+    /// thread, so an idle host can look at [`Session::library_lock_lost`]. Cheap to call again.
+    pub fn wake_on_library_lock_loss(&self, wake: impl Fn() -> Box<dyn Fn() + Send + Sync>) {
+        let Some(lib) = self.library.as_ref() else { return };
+        for folder in lib.lock.as_ref().and_then(LibraryLock::folder).into_iter().chain(lib.folder.as_ref()) {
+            folder.on_lock_lost(&wake);
+        }
+    }
+
     /// Let go of the open library's lock (and with it the owner note, `catalog.lock.owner`) while
     /// the library stays open in this session. For a host that ends the process without running
     /// destructors (`std::process::exit`), after [`Session::close_library`] has saved: the OS would

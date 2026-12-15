@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::lock::{LOCK, OWNER};
+use crate::lock::{LOCK, OWNER, WATCH_EVERY, parse_watch_every};
 use crate::*;
 
 /// Taken by every test here that holds a lock in this process. On Unix, spawning the child of
@@ -320,4 +320,72 @@ fn dropping_the_lock_removes_its_own_note_from_its_own_folder() {
     drop(lock);
     assert!(!dir.join(OWNER).exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A lock the file system released under the session is taken again while nobody else has had the
+/// library, so a second program is refused again; once somebody else has had it, it stays lost.
+#[test]
+fn a_released_lock_is_taken_again_only_while_nobody_else_had_the_library() {
+    let _serial = serial();
+    let dir = std::env::temp_dir().join(format!("lc-relock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = LibraryLock::acquire(&dir, "first").unwrap();
+
+    first.released_while(|| {});
+    first.look_now(&mut false);
+    assert!(matches!(LibraryLock::acquire(&dir, "second"), Err(LockError::InUse(_))), "the lock was not taken again");
+    assert!(!first.lost());
+
+    first.released_while(|| drop(LibraryLock::acquire(&dir, "second").unwrap()));
+    first.look_now(&mut false);
+    assert!(first.lost(), "another opening was not noticed");
+    drop(LibraryLock::acquire(&dir, "third").expect("a lost lock is not taken again"));
+    drop(first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A network file system can drop a lock on the server while this computer still counts it on the
+/// handle it was taken with, which then refuses every new one. A handle of this session that still
+/// holds the lock stands for it: after an outage it is closed before the lock is taken again.
+#[test]
+fn after_an_outage_the_old_handle_is_closed_before_the_lock_is_taken_again() {
+    let _serial = serial();
+    let dir = std::env::temp_dir().join(format!("lc-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = LibraryLock::acquire(&dir, "first").unwrap();
+
+    let mut doubt = true;
+    first.look_now(&mut doubt);
+    assert!(!doubt, "the lock was not taken again with a new handle");
+    assert!(matches!(LibraryLock::acquire(&dir, "second"), Err(LockError::InUse(_))));
+    assert!(!first.lost());
+
+    // a folder that stops answering is what raises the doubt (Windows can't rename an open folder)
+    #[cfg(unix)]
+    {
+        let away = dir.with_extension("away");
+        std::fs::rename(&dir, &away).unwrap();
+        first.look_now(&mut doubt);
+        assert!(doubt, "the outage was not noticed");
+        std::fs::rename(&away, &dir).unwrap();
+        first.look_now(&mut doubt);
+        assert!(!doubt, "the lock was not taken again once the folder answered");
+        assert!(!first.lost());
+    }
+
+    drop(first);
+    drop(LibraryLock::acquire(&dir, "second").expect("released on drop"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A value the watcher can't use must not stop it or make it spin.
+#[test]
+fn an_unusable_lock_check_interval_falls_back_to_the_default() {
+    // one for each way out: unset, blank, under the range, over it, not a number
+    for unusable in [None, Some(""), Some("0"), Some("3601"), Some("soon")] {
+        assert_eq!(parse_watch_every(unusable), WATCH_EVERY, "{unusable:?}");
+    }
+    assert!(parse_watch_every(Some(" 30 ")) > WATCH_EVERY);
 }

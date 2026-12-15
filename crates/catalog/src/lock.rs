@@ -36,6 +36,8 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use crate::opened_folder::OpenedFolder;
 
@@ -111,19 +113,28 @@ pub enum LockError {
     InUse(Option<LockOwner>),
 }
 
+type LockedFile = Arc<Mutex<Option<File>>>;
+
+fn locked(file: &LockedFile) -> MutexGuard<'_, Option<File>> {
+    file.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The exclusive lock on a library directory; released on drop (and by the OS if the process
 /// dies).
 #[derive(Debug)]
 pub struct LibraryLock {
     dir: PathBuf,
-    /// `None` when the file system can't lock (the library is open unlocked).
-    file: Option<File>,
+    /// The locked file, shared with the watcher, which puts a new one here when it takes a released
+    /// lock again. `None` when the file system can't lock (the library is open unlocked).
+    file: LockedFile,
     held: bool,
     /// The folder `dir` named when the lock was taken: the lock file and the owner note are in it
     /// (`None`: it couldn't be looked at).
     folder: Option<OpenedFolder>,
     /// The owner note as this lock wrote it (`None`: it wrote none).
     note: Option<Vec<u8>>,
+    /// Stops the watcher of [`LibraryLock::lost`] when dropped.
+    _watch: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl LibraryLock {
@@ -132,7 +143,7 @@ impl LibraryLock {
         let folder = OpenedFolder::at(dir).ok();
         let unlocked = |why: io::Error| {
             log::warn!("library {}: can't lock {LOCK} ({why}); opening it without protection against a second program", dir.display());
-            LibraryLock { dir: dir.to_path_buf(), file: None, held: false, folder: folder.clone(), note: None }
+            LibraryLock { dir: dir.to_path_buf(), file: LockedFile::default(), held: false, folder: folder.clone(), note: None, _watch: None }
         };
         let file = match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(LOCK)) {
             Ok(f) => f,
@@ -159,7 +170,9 @@ impl LibraryLock {
                 None
             }
         });
-        Ok(LibraryLock { dir: dir.to_path_buf(), file: Some(file), held: true, folder, note })
+        let file: LockedFile = Arc::new(Mutex::new(Some(file)));
+        let watch = note.as_ref().and(folder.as_ref()).and_then(|folder| watch(dir, folder, &file));
+        Ok(LibraryLock { dir: dir.to_path_buf(), file, held: true, folder, note, _watch: watch })
     }
 
     /// The OS lock is held (`false`: the file system can't lock; opened unprotected).
@@ -181,12 +194,36 @@ impl LibraryLock {
         self.note.as_deref()
     }
 
+    /// The lock was lost while this session held it: the folder's note is another's, or gone. A
+    /// thread of the lock looks every [`watch_every`] (not on wasm), and takes the lock again when it
+    /// was released but nobody else has had the library. Never touches the drive.
+    pub fn lost(&self) -> bool {
+        self.folder.as_ref().is_some_and(OpenedFolder::lock_lost)
+    }
+
+    /// Release the OS lock under the session, as a file server that drops it does, and run
+    /// `meanwhile` before the watcher can look. Tests only.
+    #[cfg(test)]
+    pub(crate) fn released_while(&self, meanwhile: impl FnOnce()) {
+        let file = locked(&self.file);
+        file.as_ref().unwrap().unlock().unwrap();
+        meanwhile();
+    }
+
+    /// One look of the watcher, made now. Tests only.
+    #[cfg(test)]
+    pub(crate) fn look_now(&self, doubt: &mut bool) {
+        if let Some(folder) = &self.folder {
+            look(&self.dir, folder, &mut locked(&self.file), doubt);
+        }
+    }
+
     /// Another descriptor on the locked file: what a process spawned by another thread holds
     /// between fork and exec (a `dup` refers to the same open file description). Tests only (the
     /// test that uses it is Unix-only: `flock` semantics).
     #[cfg(all(test, unix))]
     pub(crate) fn descriptor_copy(&self) -> Option<File> {
-        self.file.as_ref().and_then(|f| f.try_clone().ok())
+        locked(&self.file).as_ref().and_then(|f| f.try_clone().ok())
     }
 
     /// Remove the owner note if it is this lock's: the path still leads to the folder the lock was
@@ -202,6 +239,104 @@ impl LibraryLock {
             let _ = std::fs::remove_file(&path);
         }
     }
+}
+
+/// How often a held lock looks whether it is still this session's, unless [`WATCH_EVERY_VAR`] says
+/// otherwise.
+pub const WATCH_EVERY: Duration = Duration::from_secs(3);
+
+/// The environment variable that sets [`watch_every`], in whole seconds.
+pub const WATCH_EVERY_VAR: &str = "LIGHTCRAFT_LIBRARY_LOCK_CHECK_SECS";
+
+/// The watcher's interval: [`WATCH_EVERY_VAR`] when it holds a number of seconds from 1 to an hour,
+/// else [`WATCH_EVERY`].
+pub fn watch_every() -> Duration {
+    static EVERY: OnceLock<Duration> = OnceLock::new();
+    *EVERY.get_or_init(|| parse_watch_every(std::env::var(WATCH_EVERY_VAR).ok().as_deref()))
+}
+
+pub(crate) fn parse_watch_every(value: Option<&str>) -> Duration {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else { return WATCH_EVERY };
+    match value.parse::<u64>() {
+        Ok(secs @ 1..=3600) => Duration::from_secs(secs),
+        _ => {
+            log::warn!("{WATCH_EVERY_VAR}: {value:?} is not a number of seconds from 1 to 3600; using {}", WATCH_EVERY.as_secs());
+            WATCH_EVERY
+        }
+    }
+}
+
+/// One look of the watcher. A network file system can release the lock under a session that never
+/// hears of it, and the descriptor it was taken with is then useless: ask with a new one. The lock is
+/// taken before the note is read, so no other program can get in between the two. `doubt` is set
+/// while the lock may have been lost that way: the folder stopped answering, or the computer slept.
+#[cfg(not(target_arch = "wasm32"))]
+fn look(dir: &Path, folder: &OpenedFolder, file: &mut Option<File>, doubt: &mut bool) {
+    let open = || OpenOptions::new().read(true).write(true).open(dir.join(LOCK)).ok();
+    // A lock the server dropped can still be counted on this computer for the handle it was taken
+    // with, which refuses every new one: after an outage, close that handle before asking again.
+    if *doubt
+        && folder.check().is_ok()
+        && let Some(idle) = open()
+        && let Some(old) = file.replace(idle)
+        && let Err(e) = old.unlock()
+    {
+        log::debug!("library {}: can't release the old {LOCK}: {e}", dir.display());
+    }
+    // refused while this session (or anyone) still holds it
+    let free = open().filter(|f| f.try_lock().is_ok());
+    let ours = folder.check();
+    if let Err(e) = &ours {
+        log::debug!("library folder: {e}");
+        *doubt = true;
+    }
+    let Some(free) = free else { return };
+    if ours.is_ok() {
+        log::info!("library {}: the lock had been released; taken again", dir.display());
+        *file = Some(free);
+        *doubt = false;
+    } else if let Err(e) = free.unlock() {
+        log::warn!("library {}: can't release {LOCK}: {e}", dir.display());
+    }
+}
+
+/// Start the thread that looks after the lock of `folder`. It ends once the returned sender is
+/// dropped or the lock is released or lost.
+#[cfg(not(target_arch = "wasm32"))]
+fn watch(dir: &Path, folder: &OpenedFolder, file: &LockedFile) -> Option<std::sync::mpsc::Sender<()>> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::SystemTime;
+    const ASLEEP: Duration = Duration::from_secs(10);
+    let (stop, stopped) = channel::<()>();
+    let (dir, folder, file) = (dir.to_path_buf(), folder.clone(), file.clone());
+    let every = watch_every();
+    let thread = std::thread::Builder::new().name("library-lock".into()).spawn(move || {
+        let mut doubt = false;
+        let mut last = SystemTime::now();
+        while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+            // a wait far longer than asked for: the computer was asleep, and may have lost the lock
+            doubt |= last.elapsed().is_ok_and(|waited| waited > every + ASLEEP);
+            last = SystemTime::now();
+            // held for the whole look, so the release can't happen in the middle of it
+            let mut file = locked(&file);
+            if file.is_none() || folder.lock_lost() {
+                break;
+            }
+            look(&dir, &folder, &mut file, &mut doubt);
+        }
+    });
+    match thread {
+        Ok(_) => Some(stop),
+        Err(e) => {
+            log::warn!("can't watch the library lock: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn watch(_: &Path, _: &OpenedFolder, _: &LockedFile) -> Option<std::sync::mpsc::Sender<()>> {
+    None
 }
 
 /// Write the owner note into `dir`: a new file in place of whatever is at the name (a link planted
@@ -222,9 +357,13 @@ impl Drop for LibraryLock {
     /// the handle still closes right after, which releases the lock once every copy is gone, as
     /// before.
     fn drop(&mut self) {
+        self._watch = None;
+        // waits for a look in progress; the watcher stops once the file is gone, so the note's
+        // removal below is not taken for a loss
+        let file = locked(&self.file).take();
         if self.held {
             self.remove_own_note();
-            if let Some(f) = &self.file
+            if let Some(f) = &file
                 && let Err(e) = f.unlock()
             {
                 log::warn!("library {}: can't release {LOCK}: {e}", self.dir.display());

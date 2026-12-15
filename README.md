@@ -520,6 +520,8 @@ directive ending in `*` covers every target starting with it, as in `lightcraft*
 too, and in `lightcraft-panics.log` in the settings folder; runs with `--memory` or `LIGHTCRAFT_NO_PREFS` report
 them on standard error only. The logger is `apps/lightcraft/src/logging.rs`.
 
+**Library lock:** while a library is open, LightCraft checks every 3 seconds that it still holds its lock, and takes it again if a network file system released it and nobody else has had the library. `LIGHTCRAFT_LIBRARY_LOCK_CHECK_SECS` sets another interval, from 1 to 3600 seconds. See [docs/catalog-persistence.md](docs/catalog-persistence.md).
+
 The web build needs the `wasm32-unknown-unknown` target and the matching `wasm-bindgen` CLI
 (`cargo xtask web` prints the exact install command); see [docs/web.md](docs/web.md).
 

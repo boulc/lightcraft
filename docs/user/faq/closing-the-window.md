@@ -20,6 +20,8 @@ Only when something would be lost:
 - A task that can be stopped is still running, such as an import or an export. LightCraft asks **Quit while tasks are running?** Choose **Cancel** to keep working, or **Quit Anyway** to stop the task and quit.
 - Some changes couldn't be written to disk, for example because a drive was unplugged. LightCraft tries to save them again, and if that still fails it asks **Quit with unsaved changes?** Choose **Cancel** to stay, **Try Saving Again** once the drive is back, or **Quit Anyway** to give up those changes.
 
+If LightCraft shows **Library no longer locked**, it lost its hold on the library, for example while the computer was asleep or off the network, and another copy of LightCraft may have opened it. Nothing you change can be saved any more. Choose **Quit LightCraft**, then open the library again.
+
 With nothing running and everything saved, the window closes and LightCraft quits at once. As the app quits, LightCraft saves your settings and closes your library. If either save fails, the error goes to the log file and the app quits anyway.
 
 The second window (**Window** > **Second Window**) is different: its red button, or ⌘W while it is in front, closes only that window, and LightCraft keeps running.

@@ -8,6 +8,12 @@ wait: it writes and syncs its snapshot before it returns, and the first snapshot
 it keeps on the caller's thread. Now and then the log is
 compacted into a new snapshot. This page covers what happens to a library's files when a newer version opens it.
 
+## A lock lost while the library is open
+
+A session can lose its lock without being told: a network file system (SMB, NFS and others) drops the locks of a computer that is asleep or off the network, and some don't carry locks between computers at all. Another LightCraft, on any computer, can then open the library while the first one still has it open. Before every write of a library file, LightCraft checks that `catalog.lock.owner` still holds the note its own lock wrote. When the note is another one, or gone, nothing is written: the changes are reported as not saved, and the library has to be opened again after restarting LightCraft. The check and the write that follows are two operations, not one.
+
+The lock also looks after itself on a thread of its own, every 3 seconds; `LIGHTCRAFT_LIBRARY_LOCK_CHECK_SECS` sets another interval (1 to 3600). If the file system released the lock but nobody else has had the library (the note is still this session's), it takes the lock again, so a second program is refused as before. After the folder has stopped answering, or the computer has slept, it first closes the handle the lock was taken with: a computer can go on counting a lock the server has dropped, and refuse itself a new one. Otherwise the loss is found without a change being made. The app then shows a prompt that blocks the window and only quits, and `library.info` reports `lockLost`. A change made between the loss and the next look is refused like any other write.
+
 ## Going back to an older version
 
 Opening a library saved in an older catalog format with a newer LightCraft rewrites it in that version's format, and
