@@ -296,7 +296,8 @@ pub(crate) fn parse_watch_every(value: Option<&str>) -> Duration {
 /// while the lock may have been lost that way: the folder stopped answering, or the computer slept.
 #[cfg(not(target_arch = "wasm32"))]
 fn look(dir: &Path, folder: &OpenedFolder, file: &mut Option<File>, doubt: &mut bool) {
-    let open = || OpenOptions::new().read(true).write(true).open(dir.join(LOCK)).ok();
+    // as at opening: never through a link at the name, and a file taken away is not made again
+    let open = || crate::safe_file::open_regular(&dir.join(LOCK), OpenOptions::new().read(true).write(true)).ok().flatten();
     // A lock the server dropped can still be counted on this computer for the handle it was taken
     // with, which refuses every new one: after an outage, close that handle before asking again.
     if *doubt
