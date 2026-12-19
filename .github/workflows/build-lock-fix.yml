@@ -1,0 +1,24 @@
+name: Trial build (lock fix)
+
+on:
+  push:
+    branches:
+      - test/TheGnouCommunity-Infrastructure-2800_build-lock-fix
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo --version
+      - name: Build the app
+        run: cargo build --release --locked -p lightcraft
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lightcraft-lock-fix-windows-x64
+          path: target/release/lightcraft.exe
+          if-no-files-found: error
